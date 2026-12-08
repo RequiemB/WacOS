@@ -18,7 +18,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::NetworkManagement::IpHelper::*;
@@ -418,6 +418,7 @@ struct S {
     faixa: HWND,
     temp: bool,
     botao_em: POINT,
+    show_in_games: bool,
     full_checado: u64,
     full_pendente: bool,
     s: ui::GpuSurface,
@@ -520,6 +521,7 @@ fn s() -> &'static mut S {
         faixa: HWND::default(),
         temp: false,
         botao_em: POINT::default(),
+        show_in_games: false,
         full_checado: 0,
         full_pendente: false,
         s: ui::GpuSurface::default(),
@@ -690,6 +692,7 @@ fn monitor_segue() {
         }
         MON.store(m.0 as isize, Ordering::Relaxed);
         log!("ilha: segue o ponteiro para outro monitor");
+        set_fullscreen(bloqueio::active());
         place();
         if st.shown {
             update();
@@ -1982,7 +1985,7 @@ pub fn barra_revelada(on: bool) {
 }
 fn start_frames() {
     let st = s();
-    if st.running || st.foto.is_some() {
+    if st.running || st.full || st.foto.is_some() {
         return;
     }
     st.running = true;
@@ -2017,12 +2020,11 @@ fn update() {
         return;
     }
     fora_vigia();
-    let mut m = want();
+    let m = want();
     // ia aparecer do nada: confere antes se não há algo em tela cheia
     if m != Mode::Hidden && !st.shown && st.foto.is_none() && full_on_primary() {
-        st.full = true;
-        log!("ilha: tela cheia, some");
-        m = Mode::Hidden;
+        apply_full(true);
+        return;
     }
     let now = anim::now();
     if m != st.mode {
@@ -7685,7 +7687,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_BOTAO => {
             // gancho do mouse: botão esquerdo apertado (w = 1) ou solto (w = 0)
-            if wp.0 != 0 && (!st.on || st.style == Style::Aviso) && !st.faixa.0.is_null() && shell::setting("ilha_arrastar", "1") != "0" {
+            if wp.0 != 0 && !st.full && (!st.on || st.style == Style::Aviso) && !st.faixa.0.is_null() && shell::setting("ilha_arrastar", "1") != "0" {
                 st.botao_em = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
                 SetTimer(h, TM_ARRASTO, 150, None);
             } else if wp.0 == 0 {
@@ -8284,6 +8286,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if crate::jogo::temporary_resolution(mon_ilha()) {
+                apply_full(true);
+                return LRESULT(0);
+            }
+            set_fullscreen(bloqueio::active());
+            if st.full {
+                return LRESULT(0);
+            }
             place();
             if st.shown {
                 update();
@@ -8583,6 +8593,7 @@ pub fn reload() {
         return;
     }
     let was = st.on;
+    st.show_in_games = shell::setting("ilha_em_jogos", "0") == "1";
     st.on = shell::setting("ilha", "0") == "1";
     vidro().on = shell::setting("ilha_vidro", "0") == "1"; // issue #468
     if vidro().on {
@@ -8710,6 +8721,7 @@ pub fn reload() {
     if st.foto.is_none() {
         post(WM_IL_PRIV, 0, 1);
     }
+    set_fullscreen(bloqueio::active());
     place();
     update();
     // o vidro (ou o tema) pode ter mudado sem a ilha mudar de tamanho: redesenha já (01/12/2026: desligado o vidro, o corpo
@@ -8722,7 +8734,21 @@ pub fn reload() {
 }
 /// tela cheia no monitor principal: Direct3D exclusivo ou apresentação, ou a janela mais de cima daquele monitor
 /// cobrindo a tela inteira (pula as nossas, as escondidas, as transparentes ao clique e os avisos pequenos)
+// Check the display currently hosting the Island.
+fn game_hides_island() -> Option<bool> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mon = mon_ilha();
+        if MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == mon && crate::jogo::fullscreen_game(fg) {
+            return Some(!s().show_in_games || crate::jogo::exclusive_display(mon));
+        }
+        None
+    }
+}
 fn full_on_primary() -> bool {
+    if let Some(hide) = game_hides_island() {
+        return hide;
+    }
     unsafe {
         if let Ok(q) = SHQueryUserNotificationState() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
@@ -8787,6 +8813,14 @@ fn apply_full(on: bool) {
 fn hide_now() {
     let st = s();
     unsafe {
+        let _ = KillTimer(st.wnd, TM_ARRASTO);
+        if !st.faixa.0.is_null() {
+            let _ = ShowWindow(st.faixa, SW_HIDE);
+        }
+        if GetCapture() == st.wnd {
+            let _ = ReleaseCapture();
+        }
+        st.press_hit = HitId::None;
         let _ = KillTimer(st.wnd, TM_EQ);
         let _ = KillTimer(st.wnd, TM_HOVER);
         let _ = KillTimer(st.wnd, TM_LEAVE);
@@ -8834,7 +8868,14 @@ pub fn set_fullscreen(locked: bool) {
         apply_full(true);
         return;
     }
-    if st.wnd.0.is_null() || !st.on {
+    if st.wnd.0.is_null() || st.foto.is_some() {
+        return;
+    }
+    if let Some(hide) = game_hides_island() {
+        apply_full(hide);
+        return;
+    }
+    if !(st.on || st.shown || st.full || st.temp || ia().fase != IaFase::Nada) {
         return;
     }
     let agora = unsafe { GetTickCount64() };
@@ -9081,3 +9122,37 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn hiding_island_removes_all_three_input_surfaces() {
+        unsafe {
+            let window = || {
+                let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), None,
+                    WS_POPUP, -32000, -32000, 8, 8, None, None, None, None).unwrap();
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                h
+            };
+            let windows = [window(), window(), window()];
+            let [body, glass, drag] = windows;
+            s().wnd = body;
+            vidro().back = glass;
+            s().faixa = drag;
+            s().shown = true;
+            assert!(windows.iter().all(|h| IsWindowVisible(*h).as_bool()));
+            apply_full(true);
+            assert!(windows.iter().all(|h| !IsWindowVisible(*h).as_bool()));
+            assert!(!s().running);
+            for h in windows {
+                DestroyWindow(h).unwrap();
+            }
+            s().wnd = HWND::default();
+            s().faixa = HWND::default();
+            vidro().back = HWND::default();
+            s().full = false;
+        }
+    }
+}

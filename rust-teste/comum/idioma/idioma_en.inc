@@ -1042,3 +1042,6 @@
 { L"Usar o Utilitário de Arquivamento", L"Use Archive Utility" },
 { L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"Open, compress and expand ZIP, 7z and tar files in Archive Utility. When off, Finder compresses and expands ZIP files itself and other archives open in the Windows app." },
 { L"Ícones coloridos no painel", L"Colored icons in the panel" },
+
+{ L"Mostrar em jogos em tela cheia", L"Show in fullscreen games" },
+{ L"Em tela cheia exclusiva, a ilha fica oculta para manter o foco no jogo.", L"In exclusive fullscreen, the Island stays hidden so the game keeps focus." },

@@ -50,6 +50,7 @@ const WM_APP_CAPTURA: u32 = WM_APP + 41;
 const WM_APP_VOLUME: u32 = WM_APP + 42;
 const WM_APP_MACKEY: u32 = WM_APP + 43;
 const WM_APP_EXPOSE: u32 = WM_APP + 44;
+const WM_APP_GAME_DESKTOP: u32 = WM_APP + 46;
 const WM_APP_SIRI: u32 = WM_APP + 45;
 const WM_APP_CICLA: u32 = WM_APP + 47; // GitLab #12: Alt+` (wParam 1 = para trás)
 /// alternar_janelas_app (padrão ligado), lido com os ajustes
@@ -265,6 +266,7 @@ struct Kb {
     tab_held: bool,
     finder_held: bool,
     win_vk: u32,
+    game_on_win: isize,
     win_at: u32,
     win_passed: bool,
     spot_segura: bool,
@@ -474,7 +476,9 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // nosso painel na frente e o painel fechando no soltar abria também o Iniciar. Com o painel aberto, o Win
                 // inteiro fica com o Shell (o Windows não o vê, então não tem Iniciar para abrir)
                 let painel = crate::launchpad::is_open() || crate::spotlight::is_open();
-                *st = Kb { win_down: true, win_combo: mods(), win_vk: vk, win_at: k.time, cap_key: st.cap_key, mac_key_vk: st.mac_key_vk, spot_segura: st.spot_segura, finder_held: st.finder_held, win_engolido: painel, win_segurado: !painel && mesa::is_desk_window(GetForegroundWindow()), ..Default::default() };
+                let fg = GetForegroundWindow();
+                let game_on_win = if fg.0 as isize == FULLSCREEN_GAME.load(Ordering::Relaxed) { fg.0 as isize } else { 0 };
+                *st = Kb { game_on_win, win_down: true, win_combo: mods(), win_vk: vk, win_at: k.time, cap_key: st.cap_key, mac_key_vk: st.mac_key_vk, spot_segura: st.spot_segura, finder_held: st.finder_held, win_engolido: painel, win_segurado: !painel && mesa::is_desk_window(fg), ..Default::default() };
             }
             if st.win_engolido {
                 return LRESULT(1);
@@ -493,13 +497,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let ja_fechou = GetTickCount().wrapping_sub(crate::shell::FECHADO_PELO_WIN.load(Ordering::Relaxed)) < 700;
                 let toque = k.time.wrapping_sub(st.win_at) <= 1000 || mesa::is_desk_window(GetForegroundWindow());
                 if !ja_fechou && !st.win_combo && toque {
-                    dispara_acao(crate::teclas::win_sozinha());
+                    win_tap(st.game_on_win);
                 }
                 return LRESULT(1);
             }
             if !st.win_combo && k.time.wrapping_sub(st.win_at) <= 1000 {
                 // sozinha: a ação escolhida em Ajustes > Teclado (padrão: Launchpad; issue #568 pediu o Spotlight)
-                dispara_acao(crate::teclas::win_sozinha());
+                win_tap(st.game_on_win);
             }
             // combinação que foi para o Windows (Win+V, Win+.): ele mesmo não abre o Iniciar (issue #27)
             if st.win_passed && !st.win_eaten {
@@ -769,6 +773,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     next()
 }
+fn win_tap(game: isize) {
+    if game == 0 {
+        dispara_acao(crate::teclas::win_sozinha());
+    } else {
+        post(WM_APP_GAME_DESKTOP, 0, game);
+    }
+}
 /// issue #568: a ação de um atalho escolhido pelo usuário (código = índice em teclas::ACOES + 1). Só avisos postados:
 /// o gancho não pode demorar
 fn dispara_acao(a: u8) {
@@ -950,7 +961,11 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
     if kb.VKey != 0xFF && kb.VKey != 0xE8 {
         let e_win = kb.VKey == VK_LWIN.0 || kb.VKey == VK_RWIN.0;
         if e_win && !solta {
-            if !WIN_SOZINHO.swap(true, Ordering::Relaxed) {
+            let game = FULLSCREEN_GAME.load(Ordering::Relaxed);
+            if game != 0 && game == GetForegroundWindow().0 as isize {
+                WIN_SOZINHO.store(false, Ordering::Relaxed);
+                ULTIMO_WIN.store(0, Ordering::Relaxed);
+            } else if !WIN_SOZINHO.swap(true, Ordering::Relaxed) {
                 PAINEL_NO_WIN.store(crate::launchpad::is_open() || crate::spotlight::is_open(), Ordering::Relaxed);
             }
         } else if e_win && solta {
@@ -1345,7 +1360,8 @@ pub fn apply_work_area() {
         }
         let mut want = work_area_for(hm);
         let cur = mi.rcWork;
-        if want == cur {
+        let game = HWND(FULLSCREEN_GAME.load(Ordering::Relaxed) as *mut _);
+        if want == cur || (!game.0.is_null() && MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST) == hm) || jogo::temporary_resolution(hm) {
             return TRUE;
         }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
@@ -1644,6 +1660,7 @@ pub fn nao_incomodar(mon: HMONITOR) -> bool {
 /// com mais de um monitor, só some o que está no monitor do app em tela cheia; tela travada: tudo some
 /// issue #126 (PR #177): a janela em tela cheia continua em tela cheia quando o usuário clica num app de outro
 /// monitor; o monitor dela fica sem a barra (e sem o Dock, se ele estiver lá) até algo nele vir para a frente
+static FULLSCREEN_GAME: AtomicIsize = AtomicIsize::new(0);
 static FS_JANELA: AtomicIsize = AtomicIsize::new(0);
 /// um app em tela cheia na frente (em algum monitor)
 pub fn tela_cheia() -> bool {
@@ -1654,7 +1671,9 @@ fn check_fullscreen() {
     unsafe {
         let mut fg = GetForegroundWindow();
         let locked = bloqueio::active();
-        let mut fs = !locked && is_fullscreen(fg);
+        let game = !locked && jogo::fullscreen_game(fg);
+        FULLSCREEN_GAME.store(if game { fg.0 as isize } else { 0 }, Ordering::Relaxed);
+        let mut fs = game || (!locked && is_fullscreen(fg));
         let fsj = HWND(FS_JANELA.load(Ordering::Relaxed) as *mut _);
         if fs {
             FS_JANELA.store(fg.0 as isize, Ordering::Relaxed);
@@ -2247,6 +2266,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if shk != 0 && m == shk {
         match w_.0 as u32 & 0x7FFF {
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED | HSHELL_REDRAW => {
+                // Redraws from the active game need no Dock refresh while the only display is covered.
+                if w_.0 == HSHELL_REDRAW as usize && l.0 != 0 && l.0 == FULLSCREEN_GAME.load(Ordering::Relaxed)
+                    && jogo::ativo() && GetSystemMetrics(SM_CMONITORS) == 1 {
+                    return LRESULT(0);
+                }
                 changed();
                 if w_.0 as u32 & 0x7FFF == HSHELL_REDRAW && w_.0 & 0x8000 != 0 {
                     // HSHELL_FLASH: app pedindo atenção
@@ -2313,8 +2337,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     if TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
                         auto_appearance();
                     }
-                    changed();
                     check_fullscreen();
+                    if jogo::ativo() && FULLSCREEN_GAME.load(Ordering::Relaxed) != 0 && GetSystemMetrics(SM_CMONITORS) == 1 {
+                        // Window events still run. Resume desktop maintenance on the first tick after Alt+Tab.
+                        return LRESULT(0);
+                    }
+                    changed();
                     hide_taskbars();
                     apply_work_area();
                     if shell::setting("finder_reserva", "1") == "1" {
@@ -2476,6 +2504,13 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         WM_APP_LAUNCHPAD => {
             shell::libera_frente();
             launchpad::toggle();
+            return LRESULT(0);
+        }
+        WM_APP_GAME_DESKTOP => {
+            let fg = GetForegroundWindow();
+            if fg.0 as isize == l.0 && !bloqueio::active() && jogo::fullscreen_game(fg) {
+                mesa::show_desktop(Some(fg));
+            }
             return LRESULT(0);
         }
         WM_APP_WINKEY => {
